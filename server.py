@@ -182,7 +182,7 @@ def load_sheet(force=False):
     kb.digest, kb.loaded_at, kb.source = d, time.time(), src
     if src == "online":
         kb.error = ""
-    print(f"sheet loaded ({src}): {len(items)} questions, university={uni!r}, names={kb.names}")
+    print(f"sheet loaded ({src}): {len(items)} questions ({sum(1 for i in items if i.get('spoken_en'))} with English answers), university={uni!r}, names={kb.names}")
     threading.Thread(target=prewarm, daemon=True).start()
 
 
@@ -633,7 +633,7 @@ def talk():
                 return Response(speak_pcm("Yes, I'm listening", True) if en else speak_pcm("نعم، اسمعك", False), mimetype="application/octet-stream", headers={"X-Awake": "1"})
         awake_until = 0
         spoken, screen, mood = answer_for(heard, kind, item, en)
-    print("heard:", heard, "| reply:", spoken, "|", mood)
+    print("heard:", heard, "| lang:", "EN" if en else "AR", "| kind:", kind, "| has_en_answer:", bool(item and item.get("spoken_en")), "| reply:", spoken, "|", mood)
     try:
         t1 = time.time()
         body, headers = build_body(spoken, screen)
