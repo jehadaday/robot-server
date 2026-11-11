@@ -234,18 +234,22 @@ def transcribe(pcm):
     return t.strip()
 
 
+_tl = threading.local()
+
+
 def listen_and_match(pcm):
     """One Gemini call: transcript + matched row. -> (heard, kind, item) ; heard None = nothing said."""
     import base64
     items = kb.items
+    _tl.lang = ""
     if not items:
         return transcribe(pcm), "NONE", None
     listing = "\n".join(f"{it['id']}: " + " / ".join(it["questions"][:6]) for it in (items if len(items) <= 120 else items[:120]))
     prompt = (f"هذا تسجيل صوتي لطالب يسأل روبوت استعلامات في {kb.university or 'الجامعة'}. "
-              "اولا اكتب ما قيل بالضبط نصاً. بعدها اكتب ||| . بعدها اكتب رقم السطر من القائمة ادناه الذي يطابق معنى السؤال "
+              "اولا اكتب ما قيل بالضبط نصاً وبنفس اللغة والحروف التي قيل بها (اذا كان الكلام انجليزي اكتبه بحروف انجليزية ولا تترجمه ولا تكتبه بحروف عربية). بعدها اكتب ||| . بعدها اكتب رقم السطر من القائمة ادناه الذي يطابق معنى السؤال "
               "(تجاهل اسم الروبوت اذا نُودي). اذا كان ترحيب او سلام اكتب HELLO، شكر اكتب THANKS، يسأل من انت او شنو تسوي اكتب WHO، "
               "واذا ما يطابق اي سطر بوضوح اكتب NONE.\n"
-              "الشكل: <ما قيل> ||| <رقم او كلمة>\nاذا ما في كلام بشري واضح اكتب فقط IGNORE.\n\nالقائمة:\n" + listing)
+              "الشكل: <ما قيل> ||| <رقم او كلمة> ||| <EN اذا السؤال بالانجليزية او AR اذا بالعربية>\nاذا ما في كلام بشري واضح اكتب فقط IGNORE.\n\nالقائمة:\n" + listing)
     audio = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_from_pcm(pcm, IN_RATE)).decode()}}
     t = _gemini({"contents": [{"role": "user", "parts": [{"text": prompt}, audio]}], "generationConfig": {"maxOutputTokens": 200}})
     print("merged raw:", t)
@@ -253,7 +257,9 @@ def listen_and_match(pcm):
         return None, "NONE", None
     if "|||" not in t:
         return t.strip(), None, None            # malformed: caller falls back to the 2-step path
-    heard, code = [x.strip() for x in t.split("|||", 1)]
+    parts = [x.strip() for x in t.split("|||")]
+    heard, code = parts[0], parts[1]
+    _tl.lang = parts[2].upper() if len(parts) > 2 else ""
     up = code.upper()
     for k in ("HELLO", "THANKS", "WHO", "NONE"):
         if k in up:
@@ -611,7 +617,8 @@ def talk():
         except Exception as e:
             print("sheet refresh error", e)
     heard, kind, item = listen_and_match(pcm)          # slow network call: not under the lock
-    print(f"timing listen+match {time.time() - t0:.1f}s")
+    en = ("EN" in getattr(_tl, "lang", "")) or is_english(heard or "")
+    print(f"timing listen+match {time.time() - t0:.1f}s, lang={'EN' if en else 'AR'}")
     if not heard:
         return ("", 204)
     with lock:
@@ -623,9 +630,9 @@ def talk():
             if only_name(heard):
                 awake_until = time.time() + AWAKE_WINDOW
                 print("wake only ->", heard)
-                return Response(speak_pcm("Yes, I'm listening" if is_english(heard) else "نعم، اسمعك"), mimetype="application/octet-stream", headers={"X-Awake": "1"})
+                return Response(speak_pcm("Yes, I'm listening", True) if en else speak_pcm("نعم، اسمعك", False), mimetype="application/octet-stream", headers={"X-Awake": "1"})
         awake_until = 0
-        spoken, screen, mood = answer_for(heard, kind, item, is_english(heard))
+        spoken, screen, mood = answer_for(heard, kind, item, en)
     print("heard:", heard, "| reply:", spoken, "|", mood)
     try:
         t1 = time.time()
