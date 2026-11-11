@@ -395,7 +395,7 @@ def canned(kind, en=False):
         return {"HELLO": ("Hello! How can I help you?", "happy"),
                 "THANKS": ("You're welcome, happy to help!", "love"),
                 "WHO": ("I'm the information desk robot. Ask me anything about the college.", "happy")}.get(
-            kind, ("Sorry, I don't have that information. Please visit the information office.", "neutral"))
+            kind, ("Sorry, I don't have an answer to this question. You can visit the information office or ask in a different way.", "neutral"))
     uni = f" في {kb.university}" if kb.university else ""
     if kind == "HELLO":
         return "هلا والله، شلون أكدر أساعدك؟", "happy"
@@ -403,7 +403,7 @@ def canned(kind, en=False):
         return "العفو، بخدمتك دائماً", "love"
     if kind == "WHO":
         return f"أنا روبوت الاستعلامات{uni}. اسألني عن اي معلومة تخص الجامعة.", "happy"
-    return "ما عندي هذي المعلومة، راجع مكتب الاستعلامات بالجامعة.", "neutral"
+    return "عذراً، ما عندي جواب على هذا السؤال. تكدر تراجع شعبة الاستعلامات أو تسأل بطريقة ثانية.", "neutral"
 
 
 def answer_for(heard, kind=None, item=None, en=False):
