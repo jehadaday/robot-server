@@ -131,6 +131,18 @@ def wrap(text, max_w):
     return lines
 
 
+def wrap_ltr(text, max_w):
+    lines, cur = [], []
+    for w in text.split():
+        if cur and font().getlength(" ".join(cur + [w])) > max_w:
+            lines.append(cur); cur = [w]
+        else:
+            cur.append(w)
+    if cur:
+        lines.append(cur)
+    return lines
+
+
 def _pack(img):
     img = img.convert("1")
     px = img.load()
@@ -145,10 +157,15 @@ def _pack(img):
     return bytes(out)
 
 
+def _has_ar(t):
+    return any(_is_ar(ch) for ch in t)
+
+
 def render_pages(text):
     """-> list of bytes, each 30*240 = 7200 bytes (1bpp, MSB first, 1 = lit)."""
     text = re.sub(r"\s+", " ", text or "").strip() or "-"
-    lines = wrap(text, W - 2 * MARGIN)
+    ltr = not _has_ar(text)
+    lines = wrap_ltr(text, W - 2 * MARGIN) if ltr else wrap(text, W - 2 * MARGIN)
     groups = [lines[i:i + MAX_LINES] for i in range(0, len(lines), MAX_LINES)][:MAX_PAGES]
     # balance: avoid a last page with a single short orphan line when possible
     pages = []
@@ -161,6 +178,10 @@ def render_pages(text):
         area_h = 196
         y = TEXT_TOP + 4 + max(0, (area_h - block_h) // 2)
         for words in grp:
+            if ltr:
+                d.text((MARGIN, y), " ".join(words), font=f, fill=255)      # English: left-aligned, normal order
+                y += LINE_H
+                continue
             vis = _visual(words)
             w = f.getlength(vis)
             d.text((W - MARGIN - w, y), vis, font=f, fill=255)     # right-aligned (RTL)

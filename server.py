@@ -39,7 +39,7 @@ LOCAL_SHEET = os.path.join(HERE, "sheet_sample.csv")      # used until/unless th
 TRANSCRIBE = "اكتب بالضبط ما قيل في هذا التسجيل الصوتي نصاً فقط، بدون اي اضافة. اذا ما في كلام بشري واضح اكتب فقط كلمة IGNORE."
 MOODS = {"happy", "sad", "surprised", "love", "star", "wink", "neutral"}
 LEGACY_NAME_FORMS = ["روبوت", "روبت", "ربوت", "رووبوت", "روبووت", "روبوط", "روبو"]
-GREETING_WORDS = {"يا", "هلا", "اهلا", "هاي", "مرحبا", "هلو", "الو", "اي", "سلام", "السلام", "عليكم"}
+GREETING_WORDS = {"hey", "hi", "hello", "ok", "okay", "yo", "يا", "هلا", "اهلا", "هاي", "مرحبا", "هلو", "الو", "اي", "سلام", "السلام", "عليكم"}
 
 app = Flask(__name__)
 lock = threading.Lock()
@@ -138,8 +138,11 @@ def parse_sheet(text):
         screen = r[2] if len(r) > 2 and r[2] else spoken
         mood = r[3].strip().lower() if len(r) > 3 and r[3].strip().lower() in MOODS else "neutral"
         qs = split_questions(r[0])
+        spoken_en = r[4] if len(r) > 4 else ""
+        screen_en = r[5] if len(r) > 5 and r[5] else spoken_en
         if qs:
             items.append({"id": len(items) + 1, "questions": qs, "spoken": spoken, "screen": screen, "mood": mood,
+                          "spoken_en": spoken_en, "screen_en": screen_en,
                           "norm": [_norm(q) for q in qs]})
     parse_sheet.settings = st
     return uni, names, greeting, items
@@ -263,6 +266,17 @@ def listen_and_match(pcm):
     return heard, "NONE", None
 
 
+# ---------------------------------------------------------------- language
+def is_english(text):
+    ar = len(re.findall(r"[\u0600-\u06FF]", text or ""))
+    la = len(re.findall(r"[A-Za-z]", text or ""))
+    return la > ar
+
+
+VOICE_EN = "en-US-GuyNeural"
+VOICE_EN_F = "en-US-JennyNeural"
+
+
 # ---------------------------------------------------------------- wake name
 def name_forms():
     forms = set()
@@ -272,6 +286,7 @@ def name_forms():
             forms.add(v)
         if v in ("روبوت",):
             forms.update(LEGACY_NAME_FORMS)
+            forms.update(["robot", "robo", "roboat", "robbot", "rowboat", "robert"])
     return forms
 
 
@@ -375,7 +390,12 @@ def match_question(question):
     return "NONE", None
 
 
-def canned(kind):
+def canned(kind, en=False):
+    if en:
+        return {"HELLO": ("Hello! How can I help you?", "happy"),
+                "THANKS": ("You're welcome, happy to help!", "love"),
+                "WHO": ("I'm the information desk robot. Ask me anything about the college.", "happy")}.get(
+            kind, ("Sorry, I don't have that information. Please visit the information office.", "neutral"))
     uni = f" في {kb.university}" if kb.university else ""
     if kind == "HELLO":
         return "هلا والله، شلون أكدر أساعدك؟", "happy"
@@ -386,14 +406,16 @@ def canned(kind):
     return "ما عندي هذي المعلومة، راجع مكتب الاستعلامات بالجامعة.", "neutral"
 
 
-def answer_for(heard, kind=None, item=None):
+def answer_for(heard, kind=None, item=None, en=False):
     """-> (spoken, screen, mood)"""
     if kind is None:
         question = strip_name(heard) or heard
         kind, item = match_question(question)
     if kind == "item":
+        if en and item.get("spoken_en"):
+            return item["spoken_en"], item.get("screen_en") or item["spoken_en"], item["mood"]
         return item["spoken"], item["screen"], item["mood"]
-    text, mood = canned(kind)
+    text, mood = canned(kind, en)
     return text, text, mood
 
 
@@ -421,8 +443,10 @@ tts_cache = LRU(300)
 page_cache = LRU(300)
 
 
-def voice_name():
+def voice_name(en=False):
     v = _norm(kb.voice)
+    if en:
+        return VOICE_EN_F if (v.startswith("رنا") or "rana" in v or "انث" in v) else VOICE_EN
     if v.startswith("رنا") or "rana" in v or "انث" in v:
         return "ar-IQ-RanaNeural"
     if v.startswith("باسل") or "bassel" in v or "ذكر" in v:
@@ -465,13 +489,15 @@ async def _tts(text: str, voice: str, rate: str) -> bytes:
     return mp3
 
 
-def speak_pcm(text: str) -> bytes:
-    voice, rate, drive = voice_name(), voice_rate(), voice_drive()
+def speak_pcm(text: str, en=None) -> bytes:
+    if en is None:
+        en = is_english(text)
+    voice, rate, drive = voice_name(en), voice_rate(), voice_drive()
     key = f"{voice}|{rate}|{drive}|{text}"
     c = tts_cache.get(key)
     if c is not None:
         return c
-    mp3 = asyncio.run(_tts(apply_pron(text), voice, rate))
+    mp3 = asyncio.run(_tts(text if en else apply_pron(text), voice, rate))
     dec = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=OUT_RATE)
     samples = array.array("h", dec.samples.tobytes())
     peak = max(max(samples), -min(samples)) if samples else 0
@@ -500,10 +526,21 @@ def prewarm():
             speak_pcm(t); pages_for(t)
         except Exception as e:
             print("prewarm error", e)
+    for k in ("HELLO", "THANKS", "WHO", "NONE"):
+        try:
+            t = canned(k, True)[0]; speak_pcm(t); pages_for(t)
+        except Exception as e:
+            print("prewarm error", e)
+    try:
+        speak_pcm("Yes, I'm listening")
+    except Exception as e:
+        print("prewarm error", e)
     for it in list(kb.items):
         try:
             pages_for(it["screen"])
             speak_pcm(it["spoken"])
+            if it.get("spoken_en"):
+                pages_for(it["screen_en"]); speak_pcm(it["spoken_en"])
         except Exception as e:
             print("prewarm error", e)
         time.sleep(0.2)
@@ -586,9 +623,9 @@ def talk():
             if only_name(heard):
                 awake_until = time.time() + AWAKE_WINDOW
                 print("wake only ->", heard)
-                return Response(speak_pcm("نعم، اسمعك"), mimetype="application/octet-stream", headers={"X-Awake": "1"})
+                return Response(speak_pcm("Yes, I'm listening" if is_english(heard) else "نعم، اسمعك"), mimetype="application/octet-stream", headers={"X-Awake": "1"})
         awake_until = 0
-        spoken, screen, mood = answer_for(heard, kind, item)
+        spoken, screen, mood = answer_for(heard, kind, item, is_english(heard))
     print("heard:", heard, "| reply:", spoken, "|", mood)
     try:
         t1 = time.time()
