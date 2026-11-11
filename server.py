@@ -272,6 +272,11 @@ def listen_and_match(pcm):
     return heard, "NONE", None
 
 
+def fix_salam(t):
+    """(ع) -> عليه السلام, so the robot reads / shows the full phrase."""
+    return re.sub(r"\(\s*ع\s*\)", "عليه السلام", t or "")
+
+
 # ---------------------------------------------------------------- language
 def is_english(text):
     ar = len(re.findall(r"[\u0600-\u06FF]", text or ""))
@@ -482,6 +487,8 @@ def voice_drive():
 
 
 def apply_pron(text):
+    text = re.sub(r"\(\s*ع\s*\)", "عليه السلام", text)
+    text = re.sub(r"عل[يى]ه?ة? السلام", "عَلَيْهِ السَّلَام", text)       # spell it out so the voice does not swallow it as "ع"
     for a, b in kb.prons:
         text = text.replace(a, b)
     return text
@@ -543,8 +550,8 @@ def prewarm():
         print("prewarm error", e)
     for it in list(kb.items):
         try:
-            pages_for(it["screen"])
-            speak_pcm(it["spoken"])
+            pages_for(fix_salam(it["screen"]))
+            speak_pcm(fix_salam(it["spoken"]))
             if it.get("spoken_en"):
                 pages_for(it["screen_en"]); speak_pcm(it["spoken_en"])
         except Exception as e:
@@ -555,7 +562,7 @@ def prewarm():
 
 def greeting_text():
     if kb.greeting:
-        return kb.greeting
+        return fix_salam(kb.greeting)
     uni = f" في {kb.university}" if kb.university else ""
     return f"أهلاً بيكم{uni}. أنا روبوت الاستعلامات، ناديني {kb.names[0]} واسألني."
 
@@ -633,6 +640,7 @@ def talk():
                 return Response(speak_pcm("Yes, I'm listening", True) if en else speak_pcm("نعم، اسمعك", False), mimetype="application/octet-stream", headers={"X-Awake": "1"})
         awake_until = 0
         spoken, screen, mood = answer_for(heard, kind, item, en)
+        spoken, screen = fix_salam(spoken), fix_salam(screen)
     print("heard:", heard, "| lang:", "EN" if en else "AR", "| kind:", kind, "| has_en_answer:", bool(item and item.get("spoken_en")), "| reply:", spoken, "|", mood)
     try:
         t1 = time.time()
