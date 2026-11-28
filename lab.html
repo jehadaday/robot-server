@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مختبر الروبوت</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#16202a;--mute:#66707a;--line:#dde2e8;--acc:#0b7a75;--acc-ink:#fff;--bad:#b3261e;--ok:#1b7a3d;--soft:#e9f4f3}
+@media (prefers-color-scheme:dark){:root{--bg:#10161c;--card:#18212a;--ink:#e8edf2;--mute:#97a3ae;--line:#2a3541;--acc:#34b5ae;--acc-ink:#06201f;--bad:#ff8a80;--ok:#6fd58f;--soft:#14302f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Segoe UI",Tahoma,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:1.5rem;margin:.2em 0}
+h2{font-size:1.1rem;margin:0 0 .6em}
+.muted{color:var(--mute);font-size:.9rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:16px 0}
+label{display:block;font-size:.9rem;color:var(--mute);margin-bottom:4px}
+input,select,textarea{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px}
+textarea{resize:vertical;min-height:90px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.row>*{flex:1 1 140px;width:auto;min-width:0}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:10px 16px;background:var(--acc);color:var(--acc-ink);cursor:pointer}
+button.alt{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+button:disabled{opacity:.5;cursor:default}
+.box{background:var(--soft);border-radius:10px;padding:10px 12px;margin-top:10px}
+.said{font-size:1.05rem;margin:.3em 0}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:.92rem}
+.kv b{color:var(--mute);font-weight:500}
+.tag{display:inline-block;border-radius:99px;padding:0 10px;font-size:.82rem;border:1px solid var(--line)}
+.good{color:var(--ok)}.warn{color:var(--bad)}
+details summary{cursor:pointer;font-weight:600}
+.ans{border-top:1px solid var(--line);padding:8px 0;display:flex;gap:8px;align-items:center}
+.ans span{flex:1;font-size:.92rem}
+.ans button{padding:4px 12px;font-size:.85rem}
+audio{width:100%;margin-top:8px}
+[dir=auto]{unicode-bidi:plaintext}
+</style>
+</head>
+<body>
+<main>
+<h1>مختبر الروبوت</h1>
+<p class="muted">اسمع نطق الأجوبة وجرّب فهم الأسئلة من المتصفح بدون الروبوت. نفس إعدادات الشيت (الصوت، السرعة، قواعد النطق).</p>
+
+<section>
+  <label for="key">مفتاح الروبوت (ROBOT_TOKEN)</label>
+  <div class="row" style="margin-top:0">
+    <input id="key" type="password" autocomplete="off" placeholder="نفس المفتاح اللي بالروبوت">
+    <button id="saveKey" style="flex:0 0 auto">تأكيد</button>
+  </div>
+  <div id="keyState" class="muted" style="margin-top:6px"></div>
+  <div id="info" class="muted" style="margin-top:4px"></div>
+</section>
+
+<section>
+  <h2>١) جرّب النطق</h2>
+  <label for="txt">النص</label>
+  <textarea id="txt" dir="auto" placeholder="اكتب جملة، أو اختر جواب من الشيت تحت"></textarea>
+  <div class="row">
+    <select id="lang" aria-label="اللغة"><option value="auto">اللغة: تلقائي</option><option value="ar">عربي</option><option value="en">English</option></select>
+    <select id="voice" aria-label="الصوت"><option value="">الصوت: حسب الشيت</option><option value="rana">رنا (عراقي)</option><option value="bassel">باسل (عراقي)</option><option value="jenny">Jenny (English)</option><option value="guy">Guy (English)</option></select>
+    <button id="say">اسمع</button>
+  </div>
+  <div id="sayOut"></div>
+  <audio id="player" controls hidden></audio>
+  <details style="margin-top:14px"><summary>أجوبة الشيت</summary><div id="answers" class="muted">أدخل المفتاح أول.</div></details>
+</section>
+
+<section>
+  <h2>٢) جرّب فهم السؤال</h2>
+  <p class="muted" style="margin-top:0">اضغط سجّل، اسأل مثل ما تسأل الروبوت (مثلاً: «روبوت، شكد القسط؟»)، واضغط إيقاف.</p>
+  <div class="row" style="margin-top:0">
+    <button id="rec">سجّل سؤال</button>
+    <label style="display:flex;gap:8px;align-items:center;margin:0;flex:1 1 200px"><input id="cmp" type="checkbox" style="width:auto"> قارن 8 و 16 كيلوهرتز</label>
+  </div>
+  <div class="row">
+    <input id="qtxt" dir="auto" placeholder="أو اكتب السؤال نصاً" style="flex:2 1 200px">
+    <button id="match" class="alt">طابق</button>
+  </div>
+  <div id="listenOut"></div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let KEY = "";
+try { KEY = sessionStorage.getItem("labkey") || ""; } catch (e) {}
+const qs = new URLSearchParams(location.search);
+if (qs.get("key")) { KEY = qs.get("key"); history.replaceState(null, "", location.pathname); }
+$("key").value = KEY;
+
+async function api(path, opt = {}) {
+  opt.headers = Object.assign({ "X-Robot-Key": KEY }, opt.headers || {});
+  const r = await fetch(path, opt);
+  if (r.status === 403) throw new Error("المفتاح غلط");
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((j && j.error) || ("خطأ " + r.status));
+  return j;
+}
+
+async function loadInfo() {
+  try {
+    const j = await api("/lab/answers");
+    $("keyState").innerHTML = '<span class="good">المفتاح صحيح</span>';
+    $("info").textContent = `${j.university || "—"} · ${j.items.length} سؤال · صوت: ${j.voice.replace("ar-IQ-", "").replace("Neural", "")} · سرعة ${j.rate} · دقة الفهم: ${j.quality} · قواعد نطق: ${j.prons}`;
+    const box = $("answers");
+    box.innerHTML = "";
+    j.items.forEach(it => {
+      const d = document.createElement("div");
+      d.className = "ans";
+      d.innerHTML = `<span dir="auto">${esc(it.q)}</span><button class="alt" data-k="ar">عربي</button>${it.en ? '<button class="alt" data-k="en">EN</button>' : ""}`;
+      d.querySelectorAll("button").forEach(b => b.onclick = () => {
+        $("txt").value = b.dataset.k === "en" ? it.en : it.ar;
+        $("lang").value = b.dataset.k;
+        say();
+      });
+      box.appendChild(d);
+    });
+  } catch (e) {
+    $("keyState").innerHTML = '<span class="warn">' + esc(e.message) + "</span>";
+  }
+}
+$("saveKey").onclick = () => {
+  KEY = $("key").value.trim();
+  try { sessionStorage.setItem("labkey", KEY); } catch (e) {}
+  loadInfo();
+};
+if (KEY) loadInfo();
+
+async function say() {
+  const text = $("txt").value.trim();
+  if (!text) return;
+  $("say").disabled = true;
+  $("sayOut").innerHTML = '<div class="box muted">جاري توليد الصوت…</div>';
+  try {
+    const j = await api("/lab/say", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, lang: $("lang").value, voice: $("voice").value }) });
+    $("sayOut").innerHTML = `<div class="box"><div class="muted">النص اللي انقرأ فعلاً (بعد تنظيف الأرقام والرموز وقواعد النطق):</div><div class="said" dir="auto">${esc(j.said)}</div><div class="muted">${esc(j.voice)} · ${j.seconds} ثانية</div></div>`;
+    const p = $("player");
+    p.hidden = false;
+    p.src = "data:audio/wav;base64," + j.wav;
+    p.play().catch(() => {});
+  } catch (e) {
+    $("sayOut").innerHTML = '<div class="box warn">' + esc(e.message) + "</div>";
+  }
+  $("say").disabled = false;
+}
+$("say").onclick = say;
+
+function card(j, label) {
+  const a = j.audio;
+  let h = `<div class="box"><div class="kv">`;
+  if (label) h += `<b>الإرسال</b><span>${esc(label)}</span>`;
+  h += `<b>سمع</b><span class="said" dir="auto">${esc(j.heard || "(ما سمع كلام)")}</span>`;
+  if (j.heard && label !== "نص") h += `<b>النداء</b><span class="${j.wake ? "good" : "warn"}">${j.wake ? "بدأ باسم الروبوت" : "ما بدأ باسم الروبوت (الروبوت راح يتجاهله إذا ما كان صاحي)"}</span>`;
+  const KIND = { item: "طابق سؤال", NONE: "ما لقى جواب بالشيت", HELLO: "ترحيب", THANKS: "شكر", WHO: "سؤال عن الروبوت" };
+  h += `<b>النتيجة</b><span>${KIND[j.kind] || esc(j.kind || "")}${j.item_id ? " رقم " + j.item_id : ""} (${j.lang === "EN" ? "إنجليزي" : "عربي"})</span>`;
+  if (j.matched) h += `<b>طابق</b><span dir="auto">${esc(j.matched)}</span>`;
+  if (j.answer) h += `<b>الجواب</b><span dir="auto">${esc(j.answer)}</span>`;
+  if (j.local_top3) h += `<b>أقرب نصياً</b><span>${j.local_top3.map(x => "سطر " + x[0] + " (" + x[1] + ")").join("، ")}</span>`;
+  h += `<b>الوقت</b><span>${(j.ms / 1000).toFixed(1)} ثانية${j.model ? " · " + esc(j.model) : ""}</span>`;
+  if (a) {
+    const bad = a.clipped_pct > 1 ? ' <span class="warn">(الصوت قوي ومقصوص)</span>' : (a.speech < 800 ? ' <span class="warn">(الصوت ضعيف)</span>' : "");
+    h += `<b>الصوت</b><span>${a.seconds}s · SNR ${a.snr_db}dB · مقصوص ${a.clipped_pct}%${bad}</span>`;
+  }
+  return h + "</div>";
+}
+
+async function sendListen(pcm, rate) {
+  const j = await api("/lab/listen", { method: "POST", headers: { "X-Rate": String(rate), "Content-Type": "application/octet-stream" }, body: pcm.buffer });
+  $("listenOut").insertAdjacentHTML("beforeend", card(j, rate / 1000 + " كيلوهرتز"));
+}
+
+function toPcm(f32, from, to) {
+  const ratio = from / to, n = Math.floor(f32.length / ratio), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio));
+    let s = 0, c = 0;
+    for (let k = a; k < b && k < f32.length; k++) { s += f32[k]; c++; }
+    const v = Math.max(-1, Math.min(1, c ? s / c : 0));
+    out[i] = v < 0 ? v * 32768 : v * 32767;
+  }
+  return out;
+}
+
+let mr = null, chunks = [], stream = null, timer = null;
+$("rec").onclick = async () => {
+  if (mr && mr.state === "recording") { mr.stop(); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    $("listenOut").innerHTML = '<div class="box warn">ما كدرت أشغّل المايك. اسمح للمتصفح بالمايك وافتح الصفحة بـ https.</div>';
+    return;
+  }
+  chunks = [];
+  mr = new MediaRecorder(stream);
+  mr.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  mr.onstop = onStop;
+  mr.start();
+  $("rec").textContent = "إيقاف وإرسال";
+  timer = setTimeout(() => { if (mr && mr.state === "recording") mr.stop(); }, 9000);
+};
+
+async function onStop() {
+  clearTimeout(timer);
+  stream.getTracks().forEach(t => t.stop());
+  $("rec").textContent = "سجّل سؤال";
+  $("listenOut").innerHTML = '<div class="box muted">جاري الفهم…</div>';
+  try {
+    const buf = await new Blob(chunks, { type: mr.mimeType }).arrayBuffer();
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const audio = await ac.decodeAudioData(buf);
+    const data = audio.getChannelData(0);
+    $("listenOut").innerHTML = "";
+    for (const r of ($("cmp").checked ? [8000, 16000] : [8000])) await sendListen(toPcm(data, audio.sampleRate, r), r);
+    if (ac.close) ac.close();
+  } catch (e) {
+    $("listenOut").innerHTML = '<div class="box warn">' + esc(e.message) + "</div>";
+  }
+}
+
+$("match").onclick = async () => {
+  const text = $("qtxt").value.trim();
+  if (!text) return;
+  $("listenOut").innerHTML = '<div class="box muted">جاري المطابقة…</div>';
+  try {
+    const j = await api("/lab/match", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    $("listenOut").innerHTML = card(j, "نص");
+  } catch (e) {
+    $("listenOut").innerHTML = '<div class="box warn">' + esc(e.message) + "</div>";
+  }
+};
+</script>
+</body>
+</html>

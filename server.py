@@ -3,12 +3,14 @@ ESP32 sends raw 8 kHz PCM -> Gemini transcribes -> wake name check -> Gemini pic
 from the Google Sheet -> cached edge-tts voice + Arabic text pages (for the screen) go back to the robot."""
 import array
 import asyncio
+import base64
 import csv
 import difflib
 import hashlib
 import io
 import json
 import math
+import operator
 import os
 import re
 import struct
@@ -22,15 +24,19 @@ import requests
 from flask import Flask, Response, request
 
 import arabic_text
+import speech_text
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")          # shared secret with the robot (set it on Render)
 SHEET_URL = os.environ.get("SHEET_CSV_URL", "")          # Google Sheet link (published CSV or normal share link)
 SHEET_REFRESH = 60                                       # seconds between sheet re-reads
-MODELS = ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"]    # tried in order if one is rate-limited
+MODELS_FAST = ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"]       # default: fastest first
+MODELS_ACCURATE = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]    # sheet: دقة الفهم = عالية
+GEMINI_BUDGET = 16                                        # seconds: total time one Gemini request may take (all models together)
 VOICE = "ar-IQ-BasselNeural"                              # Iraqi male voice (ar-IQ-RanaNeural = female)
 IN_RATE = 8000                                            # what the robot sends
 OUT_RATE = 16000                                          # what the robot plays
+AUDIO_TARGET = 4000                                       # speech level (RMS) quiet recordings are lifted towards
 VOICE_DRIVE = 2.0                                         # voice loudness (1 = as is, 2 = louder, 3 = very loud)
 AWAKE_WINDOW = 14                                         # seconds the robot keeps listening after "نعم"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +73,7 @@ class KB:
     voice = ""        # sheet override: صوت (رنا / باسل)
     rate = ""         # sheet override: سرعة الصوت
     drive = ""        # sheet override: قوة الصوت (loudness 0.8 - 3)
+    quality = ""      # sheet override: دقة الفهم (عالية = stronger model first, slower)
     prons = []        # sheet: نطق rows -> [(written, spoken)]
     items = []        # {"id","questions","spoken","screen","mood","norm"}
     digest = ""
@@ -98,7 +105,7 @@ def split_questions(cell):
 def parse_sheet(text):
     rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
     uni, names, greeting, items = "", [], "", []
-    st = {"voice": "", "rate": "", "drive": "", "prons": []}
+    st = {"voice": "", "rate": "", "drive": "", "quality": "", "prons": []}
     for r in rows:
         r = [c.strip() for c in r]
         if not r or not r[0]:
@@ -115,6 +122,9 @@ def parse_sheet(text):
             continue
         if key.startswith("رساله الترحيب") or key == "الترحيب":
             greeting = val
+            continue
+        if key.startswith("دقه الفهم") or key.startswith("نموذج الفهم") or key.startswith("دقه التعرف"):
+            st["quality"] = val
             continue
         if key == "صوت" or key.startswith("صوت الروبوت"):
             st["voice"] = val
@@ -179,6 +189,7 @@ def load_sheet(force=False):
     st = getattr(parse_sheet, "settings", {})
     kb.voice, kb.rate, kb.prons = st.get("voice", ""), st.get("rate", ""), st.get("prons", [])
     kb.drive = st.get("drive", "")
+    kb.quality = st.get("quality", "")
     kb.digest, kb.loaded_at, kb.source = d, time.time(), src
     if src == "online":
         kb.error = ""
@@ -195,23 +206,73 @@ def sheet_loop():
             print("sheet loop error", e)
 
 
+# ---------------------------------------------------------------- audio check
+def analyze_audio(pcm, rate):
+    """Measure the recording (logged) and gently lift quiet speech. -> (pcm, stats)."""
+    s = array.array("h")
+    s.frombytes(pcm[: len(pcm) // 2 * 2])
+    n = len(s)
+    st = {"seconds": round(n / rate, 2), "peak": 0, "speech": 0, "noise": 0, "snr_db": 0.0, "clipped_pct": 0.0, "gain": 1.0}
+    if n < rate // 10:
+        return pcm, st
+    mean = sum(s) / n
+    frame = max(1, rate // 50)                                 # 20 ms frames
+    levels = []
+    for i in range(0, n - frame + 1, frame):
+        seg = s[i:i + frame:4]                                 # every 4th sample is plenty for a level, and 4x faster
+        ms = sum(map(operator.mul, seg, seg)) / len(seg) - mean * mean
+        levels.append(math.sqrt(ms) if ms > 0 else 0.0)
+    levels.sort()
+    noise = levels[len(levels) // 10]                          # quiet frames = room noise
+    speech = levels[min(len(levels) - 1, int(len(levels) * 0.9))]   # loud frames = voice
+    peak = max(max(s), -min(s))
+    clipped = sum(1 for v in s if v >= 32000 or v <= -32000) if peak >= 32000 else 0      # full count only when something touched the ceiling
+    st.update(peak=int(peak), speech=int(speech), noise=int(noise),
+              snr_db=round(20 * math.log10(max(speech, 1) / max(noise, 1)), 1), clipped_pct=round(100 * clipped / n, 2))
+    gain = 1.0
+    if speech > 1:
+        gain = min(6.0, AUDIO_TARGET / speech, 30000 / max(peak, 1))      # lift quiet voices, never past full scale
+    if gain < 1.25:
+        gain = 1.0
+    st["gain"] = round(gain, 2)
+    if gain == 1.0 and abs(mean) < 50:
+        return pcm, st
+    out = array.array("h", (max(-32768, min(32767, int((v - mean) * gain))) for v in s))
+    return out.tobytes(), st
+
+
 # ---------------------------------------------------------------- Gemini
-_cool = {}          # model -> time until we skip it (quota exceeded / not available)
+_cool = {}          # model -> time until we skip it (quota exceeded / not available / too slow)
+_tl = threading.local()
 
 
-def _gemini(body):
-    for model in MODELS:
-        if _cool.get(model, 0) > time.time():
-            continue
+def models_order():
+    q = _norm(kb.quality)
+    return MODELS_ACCURATE if q.startswith(("عال", "دقي", "اعلي", "high", "accur", "best")) else MODELS_FAST
+
+
+def _gemini(body, budget=GEMINI_BUDGET):
+    """Try the models in order inside one total time budget. The model that answered is kept in _tl.model."""
+    body = json.loads(json.dumps(body))
+    body.setdefault("generationConfig", {}).setdefault("temperature", 0)        # same audio -> same text
+    t_start = time.time()
+    _tl.model = ""
+    order = [m for m in models_order() if _cool.get(m, 0) <= t_start] or models_order()[:1]
+    for model in order:
+        left = budget - (time.time() - t_start)
+        if left < 2:
+            break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             fast = json.loads(json.dumps(body))
-            fast.setdefault("generationConfig", {})["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
-            r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=fast, timeout=12)
+            fast["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
+            r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=fast, timeout=min(9, left))
             if r.status_code == 400:          # model doesn't accept that setting: retry plain
-                r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=body, timeout=12)
+                r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=body,
+                                  timeout=min(9, max(2, budget - (time.time() - t_start))))
             if r.status_code == 200:
                 parts = r.json()["candidates"][0]["content"]["parts"]
+                _tl.model = model
                 return "".join(p.get("text", "") for p in parts).strip()
             print("gemini", model, r.status_code, r.text[:200])
             if r.status_code in (429, 503):
@@ -220,12 +281,13 @@ def _gemini(body):
                 _cool[model] = time.time() + 3600
         except Exception as e:
             print("gemini error", model, e)
+            _cool[model] = time.time() + 20          # slow right now: next requests go straight to the next model for a while
     return None
 
 
-def transcribe(pcm):
+def transcribe(pcm, rate=IN_RATE):
     import base64
-    audio = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_from_pcm(pcm, IN_RATE)).decode()}}
+    audio = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_from_pcm(pcm, rate)).decode()}}
     body = {"contents": [{"role": "user", "parts": [{"text": TRANSCRIBE}, audio]}], "generationConfig": {"maxOutputTokens": 150}}
     t = _gemini(body)
     print("transcript:", t)
@@ -234,25 +296,40 @@ def transcribe(pcm):
     return t.strip()
 
 
-_tl = threading.local()
+def snippet(it, n=60):
+    """Start of the answer: lets the model tell apart rows whose questions look alike (e.g. fees of different departments)."""
+    t = re.sub(r"\s+", " ", fix_salam(it.get("spoken") or it.get("screen") or "")).strip()
+    return t[:n] + ("…" if len(t) > n else "")
 
 
-def listen_and_match(pcm):
+def listing_for(items):
+    return "\n".join(f"{it['id']}: " + " / ".join(it["questions"][:6]) + f"  ⟵ {snippet(it)}" for it in items)
+
+
+def listen_and_match(pcm, rate=IN_RATE):
     """One Gemini call: transcript + matched row. -> (heard, kind, item) ; heard None = nothing said."""
     import base64
     items = kb.items
     _tl.lang = ""
     if not items:
-        return transcribe(pcm), "NONE", None
-    listing = "\n".join(f"{it['id']}: " + " / ".join(it["questions"][:6]) for it in (items if len(items) <= 120 else items[:120]))
-    prompt = (f"هذا تسجيل صوتي لطالب يسأل روبوت استعلامات في {kb.university or 'الجامعة'}. "
-              "اولا اكتب ما قيل بالضبط نصاً وبنفس اللغة والحروف التي قيل بها (اذا كان الكلام انجليزي اكتبه بحروف انجليزية ولا تترجمه ولا تكتبه بحروف عربية). بعدها اكتب ||| . بعدها اكتب رقم السطر من القائمة ادناه الذي يطابق معنى السؤال "
-              "(تجاهل اسم الروبوت اذا نُودي). اذا كان ترحيب او سلام اكتب HELLO، شكر اكتب THANKS، يسأل من انت او شنو تسوي اكتب WHO، "
-              "واذا ما يطابق اي سطر بوضوح اكتب NONE.\n"
-              "الشكل: <ما قيل> ||| <رقم او كلمة> ||| <EN اذا السؤال بالانجليزية او AR اذا بالعربية>\nاذا ما في كلام بشري واضح اكتب فقط IGNORE.\n\nالقائمة:\n" + listing)
-    audio = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_from_pcm(pcm, IN_RATE)).decode()}}
+        return transcribe(pcm, rate), "NONE", None
+    listing = listing_for(items if len(items) <= 120 else items[:120])
+    prompt = (f"انت جهاز فهم كلام لروبوت استعلامات في {kb.university or 'الجامعة'}. التسجيل لشخص يسأل الروبوت بالعربية "
+              "(غالباً باللهجة العراقية الجنوبية) او بالانجليزية، وقد يبدأ بنداء الروبوت مثل «روبوت».\n"
+              "اكتب جوابك بهذا الشكل فقط (ثلاثة اجزاء تفصلها |||):\n"
+              "<ما قيل> ||| <رقم السطر او كلمة> ||| <EN او AR>\n\n"
+              "1) ما قيل: انسخ الكلام كما قيل بنفس اللغة والحروف ولا تترجم (الانجليزي بحروف انجليزية). ابدأ بنداء الروبوت اذا قيل. "
+              "اذا كلمة غير واضحة فاختر اقرب كلمة لها بالصوت والمعنى من كلمات القائمة ادناه (اسماء الاقسام والمصطلحات)، ولا تخترع كلمات غريبة.\n"
+              "2) المطابقة: اختر رقم السطر الذي يسأل عن نفس الموضوع حتى لو اختلفت الصياغة او اللهجة او اللغة، وتجاهل نداء الروبوت. "
+              "اذا السؤال عن قسم معين فاختر سطر ذلك القسم ان وجد والا فالسطر العام. "
+              "ترحيب او سلام فقط: HELLO. شكر: THANKS. يسأل من انت او شنو تسوي: WHO. "
+              "اذا الموضوع غير موجود في القائمة اصلاً (مثل الطقس او الرياضة او اسئلة عامة) اكتب NONE ولا تختر سطراً بعيداً عن الموضوع.\n"
+              "3) اللغة: EN اذا السؤال بالانجليزية، والا AR.\n"
+              "اذا ما في كلام بشري واضح (ضجيج او سعال او همهمة او صمت) اكتب IGNORE فقط.\n\n"
+              "القائمة (الرقم: صيغ السؤال ⟵ بداية الجواب):\n" + listing)
+    audio = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_from_pcm(pcm, rate)).decode()}}
     t = _gemini({"contents": [{"role": "user", "parts": [{"text": prompt}, audio]}], "generationConfig": {"maxOutputTokens": 200}})
-    print("merged raw:", t)
+    print("merged raw:", t, "| model:", getattr(_tl, "model", ""))
     if not t or "IGNORE" in t:
         return None, "NONE", None
     if "|||" not in t:
@@ -366,6 +443,13 @@ def local_score(q, item):
     return best
 
 
+def local_top(question, k=3):
+    """Offline second opinion (character n-grams): only used for the log, to see when Gemini and the text disagree."""
+    q = _norm(question)
+    best = sorted(((local_score(q, it), it["id"]) for it in kb.items), reverse=True)[:k]
+    return [(i, round(sc, 2)) for sc, i in best]
+
+
 def match_question(question):
     """-> ('item', item) | ('HELLO'|'THANKS'|'WHO'|'NONE', None)"""
     items = kb.items
@@ -375,12 +459,13 @@ def match_question(question):
     cands = items
     if len(items) > 80:
         cands = sorted(items, key=lambda it: -local_score(q, it))[:50]
-    listing = "\n".join(f"{it['id']}: " + " / ".join(it["questions"][:6]) for it in cands)
-    prompt = (f"انت مصنف اسئلة لروبوت استعلامات في {kb.university or 'الجامعة'}. القائمة ادناه فيها رقم لكل سؤال معروف وصيغه.\n"
+    listing = listing_for(cands)
+    prompt = (f"انت مصنف اسئلة لروبوت استعلامات في {kb.university or 'الجامعة'}. القائمة ادناه فيها رقم لكل سؤال معروف وصيغه وبداية جوابه.\n"
               f"{listing}\n\nسؤال الطالب (من تسجيل صوتي وقد فيه اخطاء سمع): «{question}»\n"
-              "اكتب فقط رقم السطر الذي يطابق معنى سؤال الطالب. "
+              "اكتب فقط رقم السطر الذي يسأل عن نفس الموضوع حتى لو اختلفت الصياغة او اللهجة او اللغة. "
+              "اذا السؤال عن قسم معين فاختر سطر ذلك القسم ان وجد والا فالسطر العام. "
               "اذا كان مجرد ترحيب او سلام اكتب HELLO. اذا كان شكر اكتب THANKS. اذا كان يسأل من انت او شنو تسوي اكتب WHO. "
-              "اذا ما يطابق اي سطر بوضوح اكتب NONE. لا تكتب اي شرح، فقط الرقم او الكلمة.")
+              "اذا الموضوع غير موجود في القائمة اصلاً اكتب NONE ولا تختر سطراً بعيداً عن الموضوع. لا تكتب اي شرح، فقط الرقم او الكلمة.")
     t = _gemini({"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": {"maxOutputTokens": 100}})
     print("match raw:", t)
     if t:
@@ -486,12 +571,9 @@ def voice_drive():
         return VOICE_DRIVE
 
 
-def apply_pron(text):
-    text = re.sub(r"\(\s*ع\s*\)", "عليه السلام", text)
-    text = re.sub(r"عل[يى]ه?ة? السلام", "عَلَيْهِ السَّلَام", text)       # spell it out so the voice does not swallow it as "ع"
-    for a, b in kb.prons:
-        text = text.replace(a, b)
-    return text
+def spoken_form(text, en=False):
+    """The exact text the voice reads (numbers, brackets, (ع)/(AS), sheet pronunciation rules ...). Screen text is not touched."""
+    return speech_text.speech_en(text, kb.prons) if en else speech_text.speech_ar(text, kb.prons)
 
 
 async def _tts(text: str, voice: str, rate: str) -> bytes:
@@ -502,15 +584,16 @@ async def _tts(text: str, voice: str, rate: str) -> bytes:
     return mp3
 
 
-def speak_pcm(text: str, en=None) -> bytes:
+def speak_pcm(text: str, en=None, voice=None) -> bytes:
     if en is None:
         en = is_english(text)
-    voice, rate, drive = voice_name(en), voice_rate(), voice_drive()
-    key = f"{voice}|{rate}|{drive}|{text}"
+    voice, rate, drive = voice or voice_name(en), voice_rate(), voice_drive()
+    said = spoken_form(text, en)
+    key = f"{voice}|{rate}|{drive}|{said}"            # keyed by what is really spoken: editing a "نطق" row takes effect at once
     c = tts_cache.get(key)
     if c is not None:
         return c
-    mp3 = asyncio.run(_tts(text if en else apply_pron(text), voice, rate))
+    mp3 = asyncio.run(_tts(said, voice, rate))
     dec = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=OUT_RATE)
     samples = array.array("h", dec.samples.tobytes())
     peak = max(max(samples), -min(samples)) if samples else 0
@@ -580,6 +663,15 @@ def authorized() -> bool:
     return (not ROBOT_TOKEN) or request.headers.get("X-Robot-Key") == ROBOT_TOKEN
 
 
+def request_rate():
+    """Sample rate of the uploaded audio (new firmware sends X-Rate: 16000; older firmware sends nothing = 8000)."""
+    try:
+        r = int(request.headers.get("X-Rate", IN_RATE))
+    except ValueError:
+        r = IN_RATE
+    return r if r in (8000, 16000) else IN_RATE
+
+
 @app.get("/ping")
 def ping():
     return ("ok", 200) if authorized() else ("no", 403)
@@ -614,18 +706,23 @@ def talk():
     global awake_until
     if not authorized():
         return ("no", 403)
+    rate = request_rate()
     pcm = request.get_data()
-    if len(pcm) < 4000:
+    if len(pcm) < rate // 2:
         return ("", 204)
     t0 = time.time()
+    pcm, astats = analyze_audio(pcm, rate)
     if time.time() - kb.loaded_at > 20:                # sheet is re-read before answering (the background loop alone was not reliable)
         try:
             load_sheet()
         except Exception as e:
             print("sheet refresh error", e)
-    heard, kind, item = listen_and_match(pcm)          # slow network call: not under the lock
+    heard, kind, item = listen_and_match(pcm, rate)    # slow network call: not under the lock
     en = ("EN" in getattr(_tl, "lang", "")) or is_english(heard or "")
-    print(f"timing listen+match {time.time() - t0:.1f}s, lang={'EN' if en else 'AR'}")
+    print(f"timing listen+match {time.time() - t0:.1f}s, lang={'EN' if en else 'AR'}, model={getattr(_tl, 'model', '')}, rate={rate}")
+    print("audio:", astats)
+    if heard:
+        print("local top3:", local_top(strip_name(heard) or heard))
     if not heard:
         return ("", 204)
     with lock:
@@ -651,6 +748,98 @@ def talk():
         return ("", 500)
     headers["X-Mood"] = mood
     return Response(body, mimetype="application/octet-stream", headers=headers)
+
+
+# ---------------------------------------------------------------- lab: hear the voice / try questions without the robot
+LAB_VOICES = {"rana": "ar-IQ-RanaNeural", "bassel": "ar-IQ-BasselNeural", "guy": VOICE_EN, "jenny": VOICE_EN_F}
+
+
+def _json(obj, code=200):
+    return Response(json.dumps(obj, ensure_ascii=False), status=code, mimetype="application/json")
+
+
+def _lab_result(heard, kind, item, lang, ms, model, astats=None, rate=None):
+    en = ("EN" in (lang or "")) or is_english(heard or "")
+    out = {"heard": heard, "kind": kind, "lang": "EN" if en else "AR", "ms": ms, "model": model, "audio": astats, "rate": rate}
+    if heard:
+        out["wake"] = starts_with_name(heard)
+        out["only_name"] = only_name(heard)
+        out["local_top3"] = local_top(strip_name(heard) or heard)
+    if item:
+        out["item_id"] = item["id"]
+        out["matched"] = item["questions"][0]
+        out["answer"] = item["spoken_en"] if (en and item.get("spoken_en")) else item["spoken"]
+    elif kind in ("HELLO", "THANKS", "WHO", "NONE"):
+        out["answer"] = canned(kind, en)[0]
+    return out
+
+
+@app.get("/lab")
+def lab_page():
+    with open(os.path.join(HERE, "lab.html"), encoding="utf-8") as f:
+        return Response(f.read(), mimetype="text/html")
+
+
+@app.get("/lab/answers")
+def lab_answers():
+    if not authorized():
+        return ("no", 403)
+    items = [{"id": it["id"], "q": it["questions"][0], "ar": it["spoken"], "en": it.get("spoken_en", "")} for it in kb.items]
+    return _json({"university": kb.university, "voice": voice_name(False), "voice_en": voice_name(True), "rate": voice_rate(),
+                  "drive": voice_drive(), "models": models_order(), "quality": kb.quality or "سريعة", "prons": len(kb.prons),
+                  "items": items})
+
+
+@app.post("/lab/say")
+def lab_say():
+    if not authorized():
+        return ("no", 403)
+    d = request.get_json(silent=True) or {}
+    text = (d.get("text") or "").strip()[:700]
+    if not text:
+        return _json({"error": "اكتب نص"}, 400)
+    lang = d.get("lang", "auto")
+    en = is_english(text) if lang == "auto" else (lang == "en")
+    voice = LAB_VOICES.get(d.get("voice", ""))
+    t0 = time.time()
+    try:
+        pcm = speak_pcm(text, en, voice)
+    except Exception as e:
+        print("lab say error", e)
+        return _json({"error": f"فشل توليد الصوت: {e}"}, 500)
+    return _json({"said": spoken_form(text, en), "voice": voice or voice_name(en), "seconds": round(len(pcm) / (OUT_RATE * 2), 1),
+                  "ms": int((time.time() - t0) * 1000), "wav": base64.b64encode(wav_from_pcm(pcm, OUT_RATE)).decode()})
+
+
+@app.post("/lab/listen")
+def lab_listen():
+    if not authorized():
+        return ("no", 403)
+    rate = request_rate()
+    pcm = request.get_data()
+    if len(pcm) < rate // 2:
+        return _json({"error": "التسجيل قصير جداً"}, 400)
+    pcm, astats = analyze_audio(pcm, rate)
+    t0 = time.time()
+    heard, kind, item = listen_and_match(pcm, rate)
+    ms = int((time.time() - t0) * 1000)
+    model, lang = getattr(_tl, "model", ""), getattr(_tl, "lang", "")
+    if heard and kind is None:                      # malformed merged answer: same 2-step fallback as the robot
+        kind, item = match_question(strip_name(heard) or heard)
+    return _json(_lab_result(heard, kind or "NONE", item, lang, ms, model, astats, rate))
+
+
+@app.post("/lab/match")
+def lab_match():
+    if not authorized():
+        return ("no", 403)
+    d = request.get_json(silent=True) or {}
+    text = (d.get("text") or "").strip()[:300]
+    if not text:
+        return _json({"error": "اكتب سؤال"}, 400)
+    t0 = time.time()
+    kind, item = match_question(strip_name(text) or text)
+    return _json(_lab_result(text, kind, item, "EN" if is_english(text) else "AR", int((time.time() - t0) * 1000), getattr(_tl, "model", "")))
 
 
 @app.get("/")
