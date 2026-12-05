@@ -650,6 +650,13 @@ def greeting_text():
     return f"أهلاً بيكم{uni}. أنا روبوت الاستعلامات، ناديني {kb.names[0]} واسألني."
 
 
+def wants_wifi(heard):
+    t = _norm(heard)
+    has_net = any(w in t for w in ("وايفاي", "واي فاي", "الشبكه", "شبكه", "wifi", "wi fi"))
+    has_chg = any(w in t for w in ("غير", "بدل", "تغيير", "اضبط", "اعداد", "جدد", "change"))
+    return has_net and has_chg
+
+
 def build_body(spoken, screen):
     pages = pages_for(screen)
     gfx = b"".join(pages)
@@ -738,6 +745,9 @@ def talk():
         awake_until = 0
         spoken, screen, mood = answer_for(heard, kind, item, en)
         spoken, screen = fix_salam(spoken), fix_salam(screen)
+        wifi_cmd = wants_wifi(heard)
+        if wifi_cmd:
+            spoken, screen, mood = "تمام، اتصل بشبكة Robot-Setup من موبايلك واختار الوايفاي الجديد.", "اتصل بشبكة Robot-Setup", "happy"
     print("heard:", heard, "| lang:", "EN" if en else "AR", "| kind:", kind, "| has_en_answer:", bool(item and item.get("spoken_en")), "| reply:", spoken, "|", mood)
     try:
         t1 = time.time()
@@ -747,6 +757,8 @@ def talk():
         print("tts error", e)
         return ("", 500)
     headers["X-Mood"] = mood
+    if wifi_cmd:
+        headers["X-Wifi"] = "1"
     return Response(body, mimetype="application/octet-stream", headers=headers)
 
 
