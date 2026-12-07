@@ -30,8 +30,8 @@ API_KEY = os.environ.get("GEMINI_API_KEY", "")
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")          # shared secret with the robot (set it on Render)
 SHEET_URL = os.environ.get("SHEET_CSV_URL", "")          # Google Sheet link (published CSV or normal share link)
 SHEET_REFRESH = 60                                       # seconds between sheet re-reads
-MODELS_FAST = ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"]       # default: fastest first
-MODELS_ACCURATE = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]    # sheet: دقة الفهم = عالية
+MODELS_FAST = ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-3.8-flash"]       # default: fastest first
+MODELS_ACCURATE = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.8-flash"]    # sheet: دقة الفهم = عالية
 GEMINI_BUDGET = 16                                        # seconds: total time one Gemini request may take (all models together)
 VOICE = "ar-IQ-BasselNeural"                              # Iraqi male voice (ar-IQ-RanaNeural = female)
 IN_RATE = 8000                                            # what the robot sends
@@ -267,13 +267,15 @@ def _call_model(model, body, plain, timeout):
             parts = r.json()["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts).strip()
         print("gemini", model, r.status_code, r.text[:200])
-        if r.status_code in (429, 503):
-            _cool[model] = time.time() + 45
+        if r.status_code == 429:
+            _cool[model] = time.time() + 600          # quota used up: not coming back within minutes
+        elif r.status_code == 503:
+            _cool[model] = time.time() + 90
         elif r.status_code in (403, 404):
             _cool[model] = time.time() + 3600
     except Exception as e:
         print("gemini error", model, e)
-        _cool[model] = time.time() + 20          # slow right now: next requests go straight to the next model for a while
+        _cool[model] = time.time() + 90          # slow right now: next requests go straight to the next model for a while
     return None
 
 

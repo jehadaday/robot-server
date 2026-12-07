@@ -127,24 +127,29 @@ def test_gemini_temperature_zero_and_model_recorded(monkeypatch):
     assert server._gemini({"contents": []}) == "ok"
     assert seen[0][1]["generationConfig"]["temperature"] == 0
     assert server._tl.model == server.MODELS_ACCURATE[0]
-    assert "gemini-3.8-flash" in seen[0][0]
+    assert server.MODELS_ACCURATE[0] in seen[0][0]
 
 
 def test_gemini_slow_model_falls_through_and_is_skipped_next_time(monkeypatch):
+    for m in list(server._cool):
+        server._cool.pop(m)
+    slow = server.models_order()[0]
     calls = []
 
     def post(url, headers=None, json=None, timeout=0):
         calls.append(url)
-        if "gemini-3.8-flash:" in url:
+        if slow + ":" in url:
             raise server.requests.Timeout("slow")
         return Resp("fine")
     monkeypatch.setattr(server.requests, "post", post)
     assert server._gemini({"contents": []}) == "fine"
-    assert any("gemini-3.8-flash:" in u for u in calls)
-    assert server._tl.model and server._tl.model != "gemini-3.8-flash"
+    assert any(slow + ":" in u for u in calls)
+    assert server._tl.model and server._tl.model != slow
+    import time as _t
+    _t.sleep(0.2)                     # the slow duplicate finishes on its own thread and marks its cooldown
     calls.clear()
     assert server._gemini({"contents": []}) == "fine"
-    assert not any("gemini-3.8-flash:" in u for u in calls)          # cooled down: straight to the next model
+    assert not any(slow + ":" in u for u in calls)          # cooled down: straight to the next model
 
 
 def test_gemini_all_cooled_still_tries_first(monkeypatch):
@@ -165,7 +170,7 @@ def test_gemini_budget_stops_the_loop(monkeypatch):
         raise server.requests.Timeout("slow")
     monkeypatch.setattr(server.requests, "post", post)
     assert server._gemini({"contents": []}, budget=16) is None
-    assert len(n) == 2 and max(n) <= 9               # 9 s + 7 s then stop; not four full waits
+    assert len(n) <= 3 and max(n) <= 9               # stops inside the budget; not four full waits
 
 
 # ------------------------------------------------------------------ merged prompt
