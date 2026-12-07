@@ -242,6 +242,7 @@ def analyze_audio(pcm, rate):
 
 
 # ---------------------------------------------------------------- Gemini
+_last_sorry = 0.0
 _cool = {}          # model -> time until we skip it (quota exceeded / not available / too slow)
 _tl = threading.local()
 
@@ -251,37 +252,70 @@ def models_order():
     return MODELS_ACCURATE if q.startswith(("عال", "دقي", "اعلي", "high", "accur", "best")) else MODELS_FAST
 
 
+def _call_model(model, body, plain, timeout):
+    """One Gemini call. -> text or None (cooldowns are updated here)."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    try:
+        fast = json.loads(json.dumps(body))
+        fast["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
+        t0 = time.time()
+        r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=fast, timeout=timeout)
+        if r.status_code == 400:          # model doesn't accept that setting: retry plain
+            r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=plain,
+                              timeout=max(2, timeout - (time.time() - t0)))
+        if r.status_code == 200:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts).strip()
+        print("gemini", model, r.status_code, r.text[:200])
+        if r.status_code in (429, 503):
+            _cool[model] = time.time() + 45
+        elif r.status_code in (403, 404):
+            _cool[model] = time.time() + 3600
+    except Exception as e:
+        print("gemini error", model, e)
+        _cool[model] = time.time() + 20          # slow right now: next requests go straight to the next model for a while
+    return None
+
+
 def _gemini(body, budget=GEMINI_BUDGET):
-    """Try the models in order inside one total time budget. The model that answered is kept in _tl.model."""
+    """Ask two models at the same time and take the first answer; if both fail, try the rest one by one,
+    all inside one total time budget. The model that answered is kept in _tl.model."""
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     body = json.loads(json.dumps(body))
     body.setdefault("generationConfig", {}).setdefault("temperature", 0)        # same audio -> same text
     t_start = time.time()
     _tl.model = ""
-    order = [m for m in models_order() if _cool.get(m, 0) <= t_start] or models_order()[:1]
-    for model in order:
+    _tl.failed = False
+    order = [m for m in models_order() if _cool.get(m, 0) <= t_start] or models_order()[:2]
+    first, rest = order[:2], order[2:]
+    left = budget - (time.time() - t_start)
+    ex = ThreadPoolExecutor(max_workers=len(first))
+    try:
+        pending = {ex.submit(_call_model, m, body, body, min(9, left)): m for m in first}
+        while pending:
+            left = budget - (time.time() - t_start)
+            if left <= 0:
+                break
+            done, _ = wait(list(pending), timeout=left, return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for f in done:
+                m = pending.pop(f)
+                text = f.result()
+                if text is not None:
+                    _tl.model = m
+                    return text
+    finally:
+        ex.shutdown(wait=False)          # a slower duplicate call may finish on its own; its answer is dropped
+    for model in rest:
         left = budget - (time.time() - t_start)
         if left < 2:
             break
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            fast = json.loads(json.dumps(body))
-            fast["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
-            r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=fast, timeout=min(9, left))
-            if r.status_code == 400:          # model doesn't accept that setting: retry plain
-                r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=body,
-                                  timeout=min(9, max(2, budget - (time.time() - t_start))))
-            if r.status_code == 200:
-                parts = r.json()["candidates"][0]["content"]["parts"]
-                _tl.model = model
-                return "".join(p.get("text", "") for p in parts).strip()
-            print("gemini", model, r.status_code, r.text[:200])
-            if r.status_code in (429, 503):
-                _cool[model] = time.time() + 45
-            elif r.status_code in (403, 404):
-                _cool[model] = time.time() + 3600
-        except Exception as e:
-            print("gemini error", model, e)
-            _cool[model] = time.time() + 20          # slow right now: next requests go straight to the next model for a while
+        text = _call_model(model, body, body, min(9, left))
+        if text is not None:
+            _tl.model = model
+            return text
+    _tl.failed = True
     return None
 
 
@@ -710,7 +744,7 @@ def hello():
 
 @app.post("/talk")
 def talk():
-    global awake_until
+    global awake_until, _last_sorry
     if not authorized():
         return ("no", 403)
     rate = request_rate()
@@ -731,6 +765,14 @@ def talk():
     if heard:
         print("local top3:", local_top(strip_name(heard) or heard))
     if not heard:
+        if getattr(_tl, "failed", False) and time.time() - _last_sorry > 20:      # Gemini unreachable: tell people instead of staying silent
+            _last_sorry = time.time()
+            try:
+                body, headers = build_body("ما سمعتك زين، عيد من فضلك.", "ما سمعتك زين، عيد من فضلك")
+                headers["X-Mood"] = "sad"
+                return Response(body, mimetype="application/octet-stream", headers=headers)
+            except Exception as e:
+                print("sorry tts error", e)
         return ("", 204)
     with lock:
         awake = time.time() < awake_until or request.headers.get("X-Force") == "1"      # X-Force: robot button pressed

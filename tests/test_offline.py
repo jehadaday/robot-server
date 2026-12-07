@@ -141,7 +141,7 @@ def test_gemini_slow_model_falls_through_and_is_skipped_next_time(monkeypatch):
     monkeypatch.setattr(server.requests, "post", post)
     assert server._gemini({"contents": []}) == "fine"
     assert any("gemini-3.8-flash:" in u for u in calls)
-    assert server._tl.model == "gemini-flash-latest"
+    assert server._tl.model and server._tl.model != "gemini-3.8-flash"
     calls.clear()
     assert server._gemini({"contents": []}) == "fine"
     assert not any("gemini-3.8-flash:" in u for u in calls)          # cooled down: straight to the next model
@@ -340,3 +340,31 @@ def test_lab_listen_nothing_said(monkeypatch):
     monkeypatch.setattr(server.requests, "post", lambda *a, **k: Resp("IGNORE"))
     j = client().post("/lab/listen", data=pcm_sine(2, 8000, 100), headers=H).get_json()
     assert j["heard"] is None and "item_id" not in j
+
+
+def test_gemini_two_models_in_parallel_first_answer_wins(monkeypatch):
+    import time as _t
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    def post(url, headers=None, json=None, timeout=0):
+        if server.models_order()[0] + ":" in url:
+            _t.sleep(0.6)
+            return Resp("slow-one")
+        return Resp("fast-one")
+    monkeypatch.setattr(server.requests, "post", post)
+    t0 = _t.time()
+    assert server._gemini({"contents": []}) == "fast-one"
+    assert _t.time() - t0 < 0.5
+
+
+def test_gemini_total_failure_sets_failed_flag(monkeypatch):
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    class R503:
+        status_code = 503
+        text = "busy"
+    monkeypatch.setattr(server.requests, "post", lambda *a, **k: R503())
+    assert server._gemini({"contents": []}) is None
+    assert server._tl.failed is True
