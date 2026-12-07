@@ -440,3 +440,63 @@ def test_groq_failure_falls_back_to_gemini(monkeypatch):
     assert kind == "item" and server._tl.model != "groq"
     assert server._groq_cool["stt"] > time.time()               # skipped for a while, not retried on every question
     server._groq_cool.update(stt=0.0, llm=0.0)
+
+
+def test_groq_llm_model_404_skips_to_next_model(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    server._groq_llm_cool.clear()
+    used = []
+
+    def post(url, **kw):
+        if "audio/transcriptions" in url:
+            return GResp({"text": "روبوت اريد اعرف عن الشي ذاك", "language": "Arabic"})
+        model = kw["json"]["model"]
+        used.append(model)
+        if model == server.GROQ_LLMS[0]:
+            return GResp({"error": "model_not_found"}, 404)
+        return GResp({"choices": [{"message": {"content": "NONE"}}]})
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "NONE" and used[:2] == [server.GROQ_LLMS[0], server.GROQ_LLMS[1]]
+    server._groq_llm_cool.clear()
+
+
+def test_groq_unnamed_clear_question_answers_without_gemini(monkeypatch):
+    calls = _groq_setup(monkeypatch, {"text": "شكد القسط", "language": "Arabic"})
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "item" and item["id"] == 1
+
+
+def test_groq_unnamed_weak_goes_to_gemini_rescue(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    def post(url, **kw):
+        if "api.groq.com" in url:
+            return GResp({"text": "يرى بطماء الاقسام", "language": "Arabic"})
+        return Resp("روبوت ما هي الاقسام ||| 2 ||| AR")
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert heard.startswith("روبوت") and kind == "item" and item["id"] == 2
+
+
+def test_groq_rescue_with_gemini_down_is_silent_not_apology(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    class R503:
+        status_code = 503
+        text = "busy"
+
+    def post(url, **kw):
+        if "api.groq.com" in url:
+            return GResp({"text": "كلام جانبي ما له علاقة", "language": "Arabic"})
+        return R503()
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "NONE" and server._tl.failed is False

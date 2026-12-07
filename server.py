@@ -28,8 +28,8 @@ import speech_text
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")                       # optional: Groq Whisper (speech->text) + small LLM (question matching), tried before Gemini
-GROQ_STT = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
-GROQ_LLM = os.environ.get("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")
+GROQ_STT = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3")                # (the -turbo one is a bit faster but less accurate on dialect)
+GROQ_LLMS = [m for m in [os.environ.get("GROQ_LLM_MODEL", ""), "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.6-27b"] if m]   # llama-3.x were retired
 GROQ_BASE = "https://api.groq.com/openai/v1"
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")          # shared secret with the robot (set it on Render)
 SHEET_URL = os.environ.get("SHEET_CSV_URL", "")          # Google Sheet link (published CSV or normal share link)
@@ -353,7 +353,10 @@ WHISPER_JUNK = ("اشتركوا في القناة", "اشترك في القنا�
 
 
 def _stt_hint():
-    parts = [kb.university or "", "، ".join(kb.names[:3])] + [it["questions"][0] for it in kb.items[:12] if it.get("questions")]
+    """Whisper imitates the style of this text: wake name first, then the college words and a sample question."""
+    nm = kb.names[0] if kb.names else "روبوت"
+    parts = [f"{nm}، " + (kb.items[0]["questions"][0] if kb.items and kb.items[0].get("questions") else ""), kb.university or ""]
+    parts += [it["questions"][0] for it in kb.items[1:10] if it.get("questions")]
     return " . ".join(p for p in parts if p)[:400]
 
 
@@ -382,22 +385,31 @@ def _stt_is_junk(j):
     return bool(segs) and all(s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -0.8 for s in segs)
 
 
+_groq_llm_cool = {}
+
+
 def _groq_chat(prompt):
-    if time.time() < _groq_cool["llm"]:
-        return None
-    try:
-        r = requests.post(GROQ_BASE + "/chat/completions", headers={"Authorization": "Bearer " + GROQ_KEY},
-                          json={"model": GROQ_LLM, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 12},
-                          timeout=5)
-        if r.status_code != 200:
-            print("groq llm", r.status_code, r.text[:160])
-            _groq_cool["llm"] = time.time() + (60 if r.status_code == 429 else 15)
-            return None
-        return (r.json()["choices"][0]["message"]["content"] or "").strip()
-    except Exception as e:
-        print("groq llm error", e)
-        _groq_cool["llm"] = time.time() + 15
-        return None
+    """First available model of GROQ_LLMS answers; a model that does not exist / is out of quota is skipped for a while."""
+    now = time.time()
+    for model in GROQ_LLMS:
+        if _groq_llm_cool.get(model, 0) > now:
+            continue
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 300}
+        if model.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"
+        try:
+            r = requests.post(GROQ_BASE + "/chat/completions", headers={"Authorization": "Bearer " + GROQ_KEY}, json=body, timeout=5)
+            if r.status_code != 200:
+                print("groq llm", model, r.status_code, r.text[:160])
+                _groq_llm_cool[model] = time.time() + (3600 if r.status_code in (400, 401, 403, 404) else 60 if r.status_code == 429 else 20)
+                continue
+            t = re.sub(r"<think>.*?</think>", "", r.json()["choices"][0]["message"].get("content") or "", flags=re.S).strip()
+            if t:
+                return t
+        except Exception as e:
+            print("groq llm error", model, e)
+            _groq_llm_cool[model] = time.time() + 20
+    return None
 
 
 def groq_match(question):
@@ -457,13 +469,17 @@ def _groq_listen(pcm, rate):
     if _stt_is_junk(j):
         return None, "NONE", None
     _tl.lang = "EN" if (lang.startswith("en") or is_english(text)) else "AR"
+    if not starts_with_name(text):
+        top = local_top(text, 1)
+        if top and top[0][1] >= 0.7:                               # no name, but plainly a sheet question
+            return text, "item", next(it for it in kb.items if it["id"] == top[0][0])
+        return text, "RESCUE", None                                # maybe Whisper garbled the name: Gemini decides
     kind, item = groq_match(strip_name(text) or text)
     return text, kind, item
 
 
 def listen_and_match(pcm, rate=IN_RATE):
-    """One Gemini call: transcript + matched row. -> (heard, kind, item) ; heard None = nothing said."""
-    import base64
+    """Groq first (fast, free); Gemini when Groq is down or cannot settle it. -> (heard, kind, item) ; heard None = nothing said."""
     items = kb.items
     _tl.lang = ""
     _tl.failed = False
@@ -471,7 +487,21 @@ def listen_and_match(pcm, rate=IN_RATE):
     if GROQ_KEY and items:
         r = _groq_listen(pcm, rate)
         if r is not None:
-            return r
+            if r[1] != "RESCUE":
+                return r
+            lang = _tl.lang
+            g = _gemini_listen(pcm, rate, items)
+            if _tl.failed:                                  # Gemini unavailable too: keep Groq's text (ignored without the name), no apology for side talk
+                _tl.failed, _tl.model, _tl.lang = False, "groq", lang
+                return r[0], "NONE", None
+            return g
+    return _gemini_listen(pcm, rate, items)
+
+
+def _gemini_listen(pcm, rate, items):
+    """One Gemini call: transcript + matched row."""
+    import base64
+    _tl.lang = ""
     if not items:
         return transcribe(pcm, rate), "NONE", None
     listing = listing_for(items if len(items) <= 120 else items[:120])
