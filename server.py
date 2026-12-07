@@ -360,8 +360,10 @@ def _stt_hint():
     return " . ".join(p for p in parts if p)[:400]
 
 
-def _groq_stt(pcm, rate, language=None):
-    data = {"model": GROQ_STT, "response_format": "verbose_json", "temperature": "0", "prompt": _stt_hint()}
+def _groq_stt(pcm, rate, language=None, hint=True):
+    data = {"model": GROQ_STT, "response_format": "verbose_json", "temperature": "0"}
+    if hint:
+        data["prompt"] = _stt_hint()
     if language:
         data["language"] = language
     r = requests.post(GROQ_BASE + "/audio/transcriptions", headers={"Authorization": "Bearer " + GROQ_KEY},
@@ -463,11 +465,20 @@ def _groq_listen(pcm, rate):
         print("groq stt error", e)
         _groq_cool["stt"] = time.time() + 15
         return None
-    text = (j.get("text") or "").strip()
+    if _stt_is_junk(j):                                            # often just "." : the hint prompt can confuse Whisper, try once without it
+        try:
+            j2 = _groq_stt(pcm, rate, "ar", hint=False)
+        except Exception as e:
+            print("groq stt retry error", e)
+            j2 = None
+        if j2 is not None and not _stt_is_junk(j2):
+            j, lang = j2, "arabic"
+    text = re.sub(r"^[\W_]+", "", (j.get("text") or "").strip()).strip()
+    j["text"] = text
     print("groq heard:", text, "| lang:", lang)
     _tl.model = "groq"
     if _stt_is_junk(j):
-        return None, "NONE", None
+        return None, "JUNK", None                                   # Gemini decides whether real speech was there
     _tl.lang = "EN" if (lang.startswith("en") or is_english(text)) else "AR"
     if not starts_with_name(text):
         top = local_top(text, 1)
@@ -487,13 +498,17 @@ def listen_and_match(pcm, rate=IN_RATE):
     if GROQ_KEY and items:
         r = _groq_listen(pcm, rate)
         if r is not None:
-            if r[0] is None or r[1] not in ("RESCUE", "NONE"):          # nothing said, or Groq found a row / greeting: done
+            if r[1] == "JUNK":
+                st = analyze_audio(pcm, rate)[1]
+                if st.get("seconds", 0) < 0.4 or st.get("snr_db", 0) < 12:   # really just noise: no need to spend Gemini quota
+                    return None, "NONE", None
+            elif r[0] is None or r[1] not in ("RESCUE", "NONE"):        # nothing said, or Groq found a row / greeting: done
                 return r
             lang = _tl.lang
             g = _gemini_listen(pcm, rate, items)
             if _tl.failed:                                  # Gemini unavailable too: keep Groq's text (ignored without the name), no apology for side talk
                 _tl.failed, _tl.model, _tl.lang = False, "groq", lang
-                return r[0], "NONE", None
+                return (r[0], "NONE", None) if r[1] != "JUNK" else (None, "NONE", None)
             return g
     return _gemini_listen(pcm, rate, items)
 
@@ -508,7 +523,7 @@ def _gemini_listen(pcm, rate, items):
     prompt = (f"انت جهاز فهم كلام لروبوت استعلامات في {kb.university or 'الجامعة'}. التسجيل لشخص يسأل الروبوت بالعربية "
               "(غالباً باللهجة العراقية الجنوبية) او بالانجليزية، وقد يبدأ بنداء الروبوت مثل «روبوت».\n"
               "اكتب جوابك بهذا الشكل فقط (ثلاثة اجزاء تفصلها |||):\n"
-              "<ما قيل> ||| <رقم السطر او كلمة> ||| <EN او AR>\n\n"
+              "الكلام المسموع ||| رقم السطر او كلمة ||| EN او AR\n\n"
               "1) ما قيل: انسخ الكلام كما قيل بنفس اللغة والحروف ولا تترجم (الانجليزي بحروف انجليزية). ابدأ بنداء الروبوت اذا قيل. "
               "اذا كلمة غير واضحة فاختر اقرب كلمة لها بالصوت والمعنى من كلمات القائمة ادناه (اسماء الاقسام والمصطلحات)، ولا تخترع كلمات غريبة.\n"
               "2) المطابقة: اختر رقم السطر الذي يسأل عن نفس الموضوع حتى لو اختلفت الصياغة او اللهجة او اللغة، وتجاهل نداء الروبوت. "
@@ -527,6 +542,8 @@ def _gemini_listen(pcm, rate, items):
         return t.strip(), None, None            # malformed: caller falls back to the 2-step path
     parts = [x.strip() for x in t.split("|||")]
     heard, code = parts[0], parts[1]
+    if re.search(r"[<>]", heard) or heard in ("الكلام المسموع", "ما قيل"):   # model echoed the template instead of listening
+        return None, "NONE", None
     _tl.lang = parts[2].upper() if len(parts) > 2 else ""
     up = code.upper()
     for k in ("HELLO", "THANKS", "WHO", "NONE"):

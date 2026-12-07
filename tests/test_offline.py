@@ -532,3 +532,32 @@ def test_groq_rescue_with_gemini_down_is_silent_not_apology(monkeypatch):
     monkeypatch.setattr(server.requests, "post", post)
     heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
     assert kind == "NONE" and server._tl.failed is False
+
+
+def test_groq_dot_result_retried_without_hint_prompt(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    server._groq_llm_cool.clear()
+    calls = []
+
+    def post(url, **kw):
+        if "audio/transcriptions" in url:
+            calls.append("prompt" in kw["data"])
+            if "prompt" in kw["data"]:
+                return GResp({"text": ".", "language": "english"})
+            return GResp({"text": "روبوت شكد القسط", "language": "Arabic"})
+        if "chat/completions" in url:
+            return GResp({"choices": [{"message": {"content": "1"}}]})
+        raise AssertionError("Gemini not needed")
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert calls == [True, False] and kind == "item" and item["id"] == 1
+
+
+def test_gemini_template_echo_is_ignored(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "")
+    for m in list(server._cool):
+        server._cool.pop(m)
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: Resp("<ما قيل> ||| 1 ||| AR"))
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert heard is None and item is None
