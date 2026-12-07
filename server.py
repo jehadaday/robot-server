@@ -27,6 +27,10 @@ import arabic_text
 import speech_text
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")                       # optional: Groq Whisper (speech->text) + small LLM (question matching), tried before Gemini
+GROQ_STT = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+GROQ_LLM = os.environ.get("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")
+GROQ_BASE = "https://api.groq.com/openai/v1"
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")          # shared secret with the robot (set it on Render)
 SHEET_URL = os.environ.get("SHEET_CSV_URL", "")          # Google Sheet link (published CSV or normal share link)
 SHEET_REFRESH = 60                                       # seconds between sheet re-reads
@@ -342,11 +346,132 @@ def listing_for(items):
     return "\n".join(f"{it['id']}: " + " / ".join(it["questions"][:6]) + f"  ⟵ {snippet(it)}" for it in items)
 
 
+# ---------------------------------------------------------------- Groq (free): Whisper speech->text, then match the text to a sheet row
+_groq_cool = {"stt": 0.0, "llm": 0.0}
+WHISPER_JUNK = ("اشتركوا في القناة", "اشترك في القناة", "ترجمة نانسي قنقر", "شكرا للمشاهدة", "شكرا لمشاهدتكم",
+                "subscribe to", "thanks for watching", "thank you for watching", "amara.org")
+
+
+def _stt_hint():
+    parts = [kb.university or "", "، ".join(kb.names[:3])] + [it["questions"][0] for it in kb.items[:12] if it.get("questions")]
+    return " . ".join(p for p in parts if p)[:400]
+
+
+def _groq_stt(pcm, rate, language=None):
+    data = {"model": GROQ_STT, "response_format": "verbose_json", "temperature": "0", "prompt": _stt_hint()}
+    if language:
+        data["language"] = language
+    r = requests.post(GROQ_BASE + "/audio/transcriptions", headers={"Authorization": "Bearer " + GROQ_KEY},
+                      files={"file": ("audio.wav", wav_from_pcm(pcm, rate), "audio/wav")}, data=data, timeout=7)
+    if r.status_code != 200:
+        print("groq stt", r.status_code, r.text[:160])
+        _groq_cool["stt"] = time.time() + (120 if r.status_code in (401, 403) else 60 if r.status_code == 429 else 15)
+        return None
+    return r.json()
+
+
+def _stt_is_junk(j):
+    """Whisper invents sentences out of noise ('subscribe to the channel'): drop those."""
+    text = (j.get("text") or "").strip()
+    if len(re.sub(r"[\W_]+", "", text)) < 2:
+        return True
+    n = _norm(text)
+    if any(_norm(p) in n for p in WHISPER_JUNK):
+        return True
+    segs = j.get("segments") or []
+    return bool(segs) and all(s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -0.8 for s in segs)
+
+
+def _groq_chat(prompt):
+    if time.time() < _groq_cool["llm"]:
+        return None
+    try:
+        r = requests.post(GROQ_BASE + "/chat/completions", headers={"Authorization": "Bearer " + GROQ_KEY},
+                          json={"model": GROQ_LLM, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 12},
+                          timeout=5)
+        if r.status_code != 200:
+            print("groq llm", r.status_code, r.text[:160])
+            _groq_cool["llm"] = time.time() + (60 if r.status_code == 429 else 15)
+            return None
+        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+    except Exception as e:
+        print("groq llm error", e)
+        _groq_cool["llm"] = time.time() + 15
+        return None
+
+
+def groq_match(question):
+    """-> ('item', item) | ('HELLO'|'THANKS'|'WHO'|'NONE', None). Clear local match first, else the LLM chooses among the 8 closest rows."""
+    items = kb.items
+    if not items:
+        return "NONE", None
+    q = _norm(question)
+    scored = sorted(((local_score(q, it), it) for it in items), key=lambda x: -x[0])
+    top1 = scored[0][0]
+    top2 = scored[1][0] if len(scored) > 1 else 0.0
+    if top1 >= 0.6 and top1 - top2 >= 0.15:
+        return "item", scored[0][1]
+    cands = [it for _, it in scored[:8]]
+    prompt = (f"انت مصنف اسئلة لروبوت استعلامات في {kb.university or 'الجامعة'}. القائمة فيها رقم لكل سؤال معروف وصيغه وبداية جوابه.\n"
+              f"{listing_for(cands)}\n\nسؤال الطالب (من تسجيل صوتي وقد فيه اخطاء سمع): «{question}»\n"
+              "اكتب فقط رقم السطر الذي يسأل عن نفس الموضوع حتى لو اختلفت الصياغة او اللهجة او اللغة. "
+              "اذا السؤال عن قسم معين فاختر سطر ذلك القسم ان وجد والا فالسطر العام. "
+              "مجرد ترحيب او سلام: HELLO. شكر: THANKS. يسأل من انت: WHO. "
+              "اذا الموضوع غير موجود في القائمة اكتب NONE ولا تختر سطراً بعيداً عن الموضوع. بدون اي شرح.")
+    t = _groq_chat(prompt)
+    print("groq match raw:", t)
+    if t:
+        up = t.upper()
+        for k in ("HELLO", "THANKS", "WHO", "NONE"):
+            if k in up:
+                return k, None
+        m = re.search(r"\d+", t)
+        if m:
+            for it in items:
+                if it["id"] == int(m.group()):
+                    return "item", it
+        return "NONE", None
+    return ("item", scored[0][1]) if top1 >= 0.35 else ("NONE", None)
+
+
+def _groq_listen(pcm, rate):
+    """-> (heard, kind, item), or None when Groq is unavailable (the caller then uses Gemini)."""
+    if time.time() < _groq_cool["stt"]:
+        return None
+    try:
+        j = _groq_stt(pcm, rate)
+        if j is None:
+            return None
+        lang = (j.get("language") or "").lower()
+        if lang not in ("arabic", "english", "ar", "en"):          # dialect sometimes detected as Persian/Urdu: ask again as Arabic
+            j2 = _groq_stt(pcm, rate, "ar")
+            if j2 is not None:
+                j, lang = j2, "arabic"
+    except Exception as e:
+        print("groq stt error", e)
+        _groq_cool["stt"] = time.time() + 15
+        return None
+    text = (j.get("text") or "").strip()
+    print("groq heard:", text, "| lang:", lang)
+    _tl.model = "groq"
+    if _stt_is_junk(j):
+        return None, "NONE", None
+    _tl.lang = "EN" if (lang.startswith("en") or is_english(text)) else "AR"
+    kind, item = groq_match(strip_name(text) or text)
+    return text, kind, item
+
+
 def listen_and_match(pcm, rate=IN_RATE):
     """One Gemini call: transcript + matched row. -> (heard, kind, item) ; heard None = nothing said."""
     import base64
     items = kb.items
     _tl.lang = ""
+    _tl.failed = False
+    _tl.model = ""
+    if GROQ_KEY and items:
+        r = _groq_listen(pcm, rate)
+        if r is not None:
+            return r
     if not items:
         return transcribe(pcm, rate), "NONE", None
     listing = listing_for(items if len(items) <= 120 else items[:120])
@@ -457,6 +582,14 @@ def strip_name(heard):
             n = n.replace(f, " ")
     words = [w for w in n.split() if not _word_is_name(w, forms) and w not in GREETING_WORDS]
     return " ".join(words)
+
+
+def strong_unnamed(heard, kind, item):
+    """No wake name, but the sentence clearly IS one of the sheet questions: answer anyway (side talk matches nothing)."""
+    if kind != "item" or not item:
+        return False
+    top = local_top(heard, 1)
+    return bool(top) and top[0][0] == item["id"] and top[0][1] >= 0.7
 
 
 def only_name(heard):
@@ -779,10 +912,13 @@ def talk():
     with lock:
         awake = time.time() < awake_until or request.headers.get("X-Force") == "1"      # X-Force: robot button pressed
         if not awake:
-            if not starts_with_name(heard):
+            named = starts_with_name(heard)
+            if not named and not strong_unnamed(heard, kind, item):
                 print("ignored:", heard)
                 return ("", 204)
-            if only_name(heard):
+            if not named:
+                print("answering without the name (clear match):", heard)
+            if named and only_name(heard):
                 awake_until = time.time() + AWAKE_WINDOW
                 print("wake only ->", heard)
                 return Response(speak_pcm("Yes, I'm listening", True) if en else speak_pcm("نعم، اسمعك", False), mimetype="application/octet-stream", headers={"X-Awake": "1"})

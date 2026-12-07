@@ -1,3 +1,4 @@
+import time
 """Offline tests: Gemini and the TTS library are replaced by stand-ins, so they run anywhere (no keys, no internet).
 Run:  python -m pytest tests -q
 """
@@ -291,9 +292,14 @@ def test_talk_bad_rate_header_falls_back_to_8000(monkeypatch):
     assert r.status_code == 200
 
 
-def test_talk_ignores_speech_without_name(monkeypatch):
-    monkeypatch.setattr(server.requests, "post", lambda *a, **k: Resp("شكد القسط ||| 1 ||| AR"))
+def test_talk_ignores_side_talk_without_name(monkeypatch):
+    monkeypatch.setattr(server.requests, "post", lambda *a, **k: Resp("اليوم الجو حار مرة وما اطيق ||| 1 ||| AR"))
     assert client().post("/talk", data=pcm_sine(2, 8000, 3000), headers=H).status_code == 204
+
+
+def test_talk_answers_clear_sheet_question_without_name(monkeypatch):
+    monkeypatch.setattr(server.requests, "post", lambda *a, **k: Resp("شكد القسط ||| 1 ||| AR"))
+    assert client().post("/talk", data=pcm_sine(2, 8000, 3000), headers=H).status_code == 200
 
 
 def test_talk_too_short():
@@ -373,3 +379,64 @@ def test_gemini_total_failure_sets_failed_flag(monkeypatch):
     monkeypatch.setattr(server.requests, "post", lambda *a, **k: R503())
     assert server._gemini({"contents": []}) is None
     assert server._tl.failed is True
+
+
+# ------------------------------------------------------------------ Groq path
+class GResp:
+    def __init__(self, payload, code=200):
+        self.status_code, self._p, self.text = code, payload, str(payload)
+
+    def json(self):
+        return self._p
+
+
+def _groq_setup(monkeypatch, stt_payload, llm_text="1", stt_code=200):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    calls = []
+
+    def post(url, **kw):
+        calls.append(url)
+        if "audio/transcriptions" in url:
+            return GResp(stt_payload, stt_code)
+        if "chat/completions" in url:
+            return GResp({"choices": [{"message": {"content": llm_text}}]})
+        raise AssertionError("Gemini must not be called when Groq answered: " + url)
+    monkeypatch.setattr(server.requests, "post", post)
+    return calls
+
+
+def test_groq_clear_question_needs_no_llm(monkeypatch):
+    calls = _groq_setup(monkeypatch, {"text": "روبوت شكد القسط", "language": "Arabic", "segments": []})
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "item" and item["id"] == 1 and server._tl.model == "groq"
+    assert not any("chat/completions" in u for u in calls)
+
+
+def test_groq_unclear_question_uses_llm_among_candidates(monkeypatch):
+    _groq_setup(monkeypatch, {"text": "روبوت اريد اعرف عن الشي ذاك", "language": "Arabic"}, llm_text="NONE")
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert heard and kind == "NONE"
+
+
+def test_groq_whisper_junk_is_ignored(monkeypatch):
+    _groq_setup(monkeypatch, {"text": "اشتركوا في القناة", "language": "Arabic"})
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert heard is None and getattr(server._tl, "failed", False) is False
+
+
+def test_groq_failure_falls_back_to_gemini(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    def post(url, **kw):
+        if "api.groq.com" in url:
+            return GResp({}, 503)
+        return Resp("روبوت شكد القسط ||| 1 ||| AR")
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "item" and server._tl.model != "groq"
+    assert server._groq_cool["stt"] > time.time()               # skipped for a while, not retried on every question
+    server._groq_cool.update(stt=0.0, llm=0.0)
