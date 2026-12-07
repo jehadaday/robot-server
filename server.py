@@ -27,6 +27,7 @@ import arabic_text
 import speech_text
 
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
+API_KEYS = [k for k in (API_KEY, os.environ.get("GEMINI_API_KEY_2", "").strip()) if k]       # a 2nd key from another Google project has its own free quota
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")                       # optional: Groq Whisper (speech->text) + small LLM (question matching), tried before Gemini
 GROQ_STT = os.environ.get("GROQ_STT_MODEL", "whisper-large-v3")                # (the -turbo one is a bit faster but less accurate on dialect)
 GROQ_LLMS = [m for m in [os.environ.get("GROQ_LLM_MODEL", ""), "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.6-27b"] if m]   # llama-3.x were retired
@@ -256,30 +257,52 @@ def models_order():
     return MODELS_ACCURATE if q.startswith(("عال", "دقي", "اعلي", "high", "accur", "best")) else MODELS_FAST
 
 
+_kcool = {}         # (model, key index) -> time until that key is skipped for that model
+
+
 def _call_model(model, body, plain, timeout):
-    """One Gemini call. -> text or None (cooldowns are updated here)."""
+    """One Gemini call, trying each API key in turn (a key whose quota is used up is skipped for a while).
+    -> text or None (cooldowns are updated here)."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    try:
-        fast = json.loads(json.dumps(body))
-        fast["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
-        t0 = time.time()
-        r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=fast, timeout=timeout)
-        if r.status_code == 400:          # model doesn't accept that setting: retry plain
-            r = requests.post(url, headers={"x-goog-api-key": API_KEY}, json=plain,
-                              timeout=max(2, timeout - (time.time() - t0)))
-        if r.status_code == 200:
-            parts = r.json()["candidates"][0]["content"]["parts"]
-            return "".join(p.get("text", "") for p in parts).strip()
-        print("gemini", model, r.status_code, r.text[:200])
-        if r.status_code == 429:
-            _cool[model] = time.time() + 600          # quota used up: not coming back within minutes
-        elif r.status_code == 503:
-            _cool[model] = time.time() + 90
-        elif r.status_code in (403, 404):
-            _cool[model] = time.time() + 3600
-    except Exception as e:
-        print("gemini error", model, e)
-        _cool[model] = time.time() + 90          # slow right now: next requests go straight to the next model for a while
+    keys = API_KEYS or [API_KEY]
+    t_start = time.time()
+    tried = 0
+    for i, key in enumerate(keys):
+        if _kcool.get((model, i), 0) > time.time():
+            continue
+        left = timeout - (time.time() - t_start)
+        if tried and left < 2:
+            break
+        tried += 1
+        try:
+            fast = json.loads(json.dumps(body))
+            fast["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}     # no "thinking" = faster
+            t0 = time.time()
+            r = requests.post(url, headers={"x-goog-api-key": key}, json=fast, timeout=max(2, left))
+            if r.status_code == 400:          # model doesn't accept that setting: retry plain
+                r = requests.post(url, headers={"x-goog-api-key": key}, json=plain,
+                                  timeout=max(2, left - (time.time() - t0)))
+            if r.status_code == 200:
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                return "".join(p.get("text", "") for p in parts).strip()
+            print("gemini", model, f"key{i + 1}", r.status_code, r.text[:200])
+            if r.status_code == 429:
+                _kcool[(model, i)] = time.time() + 600          # quota used up: not coming back within minutes
+                continue                                         # the other key may still have quota
+            if r.status_code == 503:
+                _cool[model] = time.time() + 90
+            elif r.status_code in (403, 404):
+                _kcool[(model, i)] = time.time() + 3600
+                if r.status_code == 404 or i == len(keys) - 1:
+                    _cool[model] = time.time() + 3600
+                continue
+            return None
+        except Exception as e:
+            print("gemini error", model, e)
+            _cool[model] = time.time() + 90          # slow right now: next requests go straight to the next model for a while
+            return None
+    if all(_kcool.get((model, i), 0) > time.time() for i in range(len(keys))):
+        _cool[model] = max(_cool.get(model, 0), min(_kcool[(model, i)] for i in range(len(keys))))
     return None
 
 

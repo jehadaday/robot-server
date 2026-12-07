@@ -561,3 +561,24 @@ def test_gemini_template_echo_is_ignored(monkeypatch):
     monkeypatch.setattr(server.requests, "post", lambda url, **kw: Resp("<ما قيل> ||| 1 ||| AR"))
     heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
     assert heard is None and item is None
+
+
+def test_second_gemini_key_used_when_first_has_no_quota(monkeypatch):
+    server._cool.clear()
+    server._kcool.clear()
+    monkeypatch.setattr(server, "API_KEYS", ["k1", "k2"])
+    seen = []
+
+    def post(url, **kw):
+        key = kw["headers"]["x-goog-api-key"]
+        seen.append(key)
+        if key == "k1":
+            return types.SimpleNamespace(status_code=429, text="quota", json=lambda: {})
+        return Resp("روبوت مرحبا ||| HELLO ||| AR")
+    monkeypatch.setattr(server.requests, "post", post)
+    out = server._call_model("gemini-flash-lite-latest", {"generationConfig": {}}, {"generationConfig": {}}, 9)
+    assert out and "HELLO" in out and seen == ["k1", "k2"]
+    seen.clear()
+    server._call_model("gemini-flash-lite-latest", {"generationConfig": {}}, {"generationConfig": {}}, 9)
+    assert seen == ["k2"]                      # k1 is skipped while its quota is used up
+    server._kcool.clear()
