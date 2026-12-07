@@ -49,7 +49,8 @@ LOCAL_SHEET = os.path.join(HERE, "sheet_sample.csv")      # used until/unless th
 
 TRANSCRIBE = "اكتب بالضبط ما قيل في هذا التسجيل الصوتي نصاً فقط، بدون اي اضافة. اذا ما في كلام بشري واضح اكتب فقط كلمة IGNORE."
 MOODS = {"happy", "sad", "surprised", "love", "star", "wink", "neutral"}
-LEGACY_NAME_FORMS = ["روبوت", "روبت", "ربوت", "رووبوت", "روبووت", "روبوط", "روبو"]
+LEGACY_NAME_FORMS = ["روبوت", "روبت", "ربوت", "رووبوت", "روبووت", "روبوط", "روبو",
+                     "باكورت", "ربا", "ربت", "ربوط", "رابوت", "ربوتو", "روبوتو"]       # last row: how Whisper often garbles the name
 GREETING_WORDS = {"hey", "hi", "hello", "ok", "okay", "yo", "يا", "هلا", "اهلا", "هاي", "مرحبا", "هلو", "الو", "اي", "سلام", "السلام", "عليكم"}
 
 app = Flask(__name__)

@@ -582,3 +582,13 @@ def test_second_gemini_key_used_when_first_has_no_quota(monkeypatch):
     server._call_model("gemini-flash-lite-latest", {"generationConfig": {}}, {"generationConfig": {}}, 9)
     assert seen == ["k2"]                      # k1 is skipped while its quota is used up
     server._kcool.clear()
+
+
+@pytest.mark.parametrize("heard", ["باكورت ما الأقسام المتوفرة", "يا ربا ما هي تكلفة اللغة", "رابوت شكد القسط"])
+def test_garbled_wake_name_is_accepted(heard):
+    assert server.starts_with_name(heard)
+
+
+@pytest.mark.parametrize("heard", ["ما الأقسام المتوفرة", "شكد القسط", "كم تكلفة الدراسة"])
+def test_normal_questions_do_not_look_like_a_name(heard):
+    assert not server.starts_with_name(heard)
