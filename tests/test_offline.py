@@ -414,9 +414,39 @@ def test_groq_clear_question_needs_no_llm(monkeypatch):
 
 
 def test_groq_unclear_question_uses_llm_among_candidates(monkeypatch):
-    _groq_setup(monkeypatch, {"text": "روبوت اريد اعرف عن الشي ذاك", "language": "Arabic"}, llm_text="NONE")
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    server._groq_llm_cool.clear()
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    def post(url, **kw):
+        if "audio/transcriptions" in url:
+            return GResp({"text": "روبوت اريد اعرف عن الشي ذاك", "language": "Arabic"})
+        if "chat/completions" in url:
+            return GResp({"choices": [{"message": {"content": "2"}}]})
+        raise AssertionError("Gemini must not be called when the LLM picked a row")
+    monkeypatch.setattr(server.requests, "post", post)
     heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
-    assert heard and kind == "NONE"
+    assert kind == "item" and item["id"] == 2 and server._tl.model == "groq"
+
+
+def test_groq_no_row_found_asks_gemini_who_hears_dialect_better(monkeypatch):
+    monkeypatch.setattr(server, "GROQ_KEY", "k")
+    server._groq_cool.update(stt=0.0, llm=0.0)
+    server._groq_llm_cool.clear()
+    for m in list(server._cool):
+        server._cool.pop(m)
+
+    def post(url, **kw):
+        if "audio/transcriptions" in url:
+            return GResp({"text": "يا روبوت وين وقع التجيل", "language": "Arabic"})
+        if "chat/completions" in url:
+            return GResp({"choices": [{"message": {"content": "NONE"}}]})
+        return Resp("روبوت وين مكان التسجيل ||| 1 ||| AR")
+    monkeypatch.setattr(server.requests, "post", post)
+    heard, kind, item = server.listen_and_match(pcm_sine(2, 16000, 3000), 16000)
+    assert kind == "item" and item["id"] == 1
 
 
 def test_groq_whisper_junk_is_ignored(monkeypatch):
@@ -451,6 +481,8 @@ def test_groq_llm_model_404_skips_to_next_model(monkeypatch):
     def post(url, **kw):
         if "audio/transcriptions" in url:
             return GResp({"text": "روبوت اريد اعرف عن الشي ذاك", "language": "Arabic"})
+        if "generativelanguage" in url:
+            return Resp("روبوت اريد اعرف عن الشي ذاك ||| NONE ||| AR")
         model = kw["json"]["model"]
         used.append(model)
         if model == server.GROQ_LLMS[0]:

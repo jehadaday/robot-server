@@ -473,7 +473,7 @@ def _groq_listen(pcm, rate):
         top = local_top(text, 1)
         if top and top[0][1] >= 0.7:                               # no name, but plainly a sheet question
             return text, "item", next(it for it in kb.items if it["id"] == top[0][0])
-        return text, "RESCUE", None                                # maybe Whisper garbled the name: Gemini decides
+        return text, "RESCUE", None                                # maybe Whisper garbled the name: Gemini decides (also used when Groq finds no matching row: Gemini hears dialect better)
     kind, item = groq_match(strip_name(text) or text)
     return text, kind, item
 
@@ -487,7 +487,7 @@ def listen_and_match(pcm, rate=IN_RATE):
     if GROQ_KEY and items:
         r = _groq_listen(pcm, rate)
         if r is not None:
-            if r[1] != "RESCUE":
+            if r[0] is None or r[1] not in ("RESCUE", "NONE"):          # nothing said, or Groq found a row / greeting: done
                 return r
             lang = _tl.lang
             g = _gemini_listen(pcm, rate, items)
